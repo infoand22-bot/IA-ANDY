@@ -9,28 +9,43 @@ import time
 import httpx
 from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 
 from app.config import MODEL, OLLAMA_URL, SYSTEM_PROMPT, ANDY_API_KEY
 from app.database import (
     initialize, history, save, remember,
-    list_memories, update_memory, forget
+    list_memories, update_memory, forget,
+    list_conversations, get_conversation, save_lead
 )
 
-app = FastAPI(title="Andy IA", version="0.2.0")
+app = FastAPI(title="Andy IA", version="0.3.0")
 ollama_lock = threading.Lock()
 ollama_process = None
+
 
 @app.on_event("startup")
 def startup():
     initialize()
 
+
 class ChatRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
     message: str = Field(min_length=1, max_length=12000)
-    conversation_id: str | None = None
+    conversation_id: str | None = Field(default=None, alias="conversationId")
+
 
 class MemoryRequest(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
+
+
+class LeadRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(default="", max_length=180)
+    phone: str = Field(default="", max_length=40)
+    company: str = Field(default="", max_length=160)
+    interest: str = Field(default="", max_length=100)
+    message: str = Field(default="", max_length=3000)
+
 
 def authenticated_user(
     authorization: str | None = Header(default=None),
@@ -45,6 +60,7 @@ def authenticated_user(
             raise HTTPException(status_code=401, detail="Não autorizado")
 
     return x_user_id
+
 
 def ensure_ollama():
     global ollama_process
@@ -97,6 +113,7 @@ def ensure_ollama():
 
     return False
 
+
 def prepare_messages(user_id, conversation_id, message):
     previous = history(user_id, conversation_id)
     memories = list_memories(user_id)
@@ -112,6 +129,7 @@ def prepare_messages(user_id, conversation_id, message):
         {"role": "user", "content": message}
     ]
 
+
 async def ask_model(messages, stream=False):
     payload = {
         "model": MODEL,
@@ -123,14 +141,17 @@ async def ask_model(messages, stream=False):
         response.raise_for_status()
         return response
 
+
 @app.get("/")
 def root():
     return {
         "name": "Andy",
         "service": "InfoAND AI",
-        "version": "0.2.0",
-        "streaming": True
+        "version": "0.3.0",
+        "streaming": True,
+        "website_dialog_api": True
     }
+
 
 @app.get("/health")
 def health():
@@ -141,6 +162,7 @@ def health():
         "ollama": "connected" if available else "disconnected",
         "model_available": available
     }
+
 
 @app.post("/chat")
 async def chat(request: ChatRequest, user_id=Depends(authenticated_user)):
@@ -158,7 +180,13 @@ async def chat(request: ChatRequest, user_id=Depends(authenticated_user)):
 
     save(user_id, conversation_id, "user", request.message)
     save(user_id, conversation_id, "assistant", answer)
-    return {"conversation_id": conversation_id, "response": answer}
+    return {
+        "conversation_id": conversation_id,
+        "conversationId": conversation_id,
+        "response": answer,
+        "answer": answer
+    }
+
 
 @app.post("/chat/stream")
 async def chat_stream(
@@ -175,7 +203,8 @@ async def chat_stream(
     async def generate():
         answer = ""
         yield "event: conversation\ndata: " + json.dumps({
-            "conversation_id": conversation_id
+            "conversation_id": conversation_id,
+            "conversationId": conversation_id
         }) + "\n\n"
 
         try:
@@ -202,7 +231,8 @@ async def chat_stream(
                 save(user_id, conversation_id, "assistant", answer)
 
             yield "event: done\ndata: " + json.dumps({
-                "conversation_id": conversation_id
+                "conversation_id": conversation_id,
+                "conversationId": conversation_id
             }) + "\n\n"
         except Exception:
             yield "event: error\ndata: " + json.dumps({
@@ -215,6 +245,50 @@ async def chat_stream(
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
 
+
+@app.get("/conversations")
+def conversations(user_id=Depends(authenticated_user)):
+    return list_conversations(user_id)
+
+
+@app.get("/conversations/{conversation_id}")
+def conversation_detail(
+    conversation_id: str,
+    user_id=Depends(authenticated_user)
+):
+    result = get_conversation(user_id, conversation_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Conversa não encontrada")
+    return result
+
+
+@app.post("/leads")
+def create_lead(
+    request: LeadRequest,
+    user_id=Depends(authenticated_user)
+):
+    email = request.email.strip()
+    phone = request.phone.strip()
+    if not email and not phone:
+        raise HTTPException(
+            status_code=422,
+            detail="Informe pelo menos um meio de contato: e-mail ou telefone."
+        )
+    if email and ("@" not in email or "." not in email.rsplit("@", 1)[-1]):
+        raise HTTPException(status_code=422, detail="E-mail inválido")
+
+    lead_id = save_lead(
+        user_id=user_id,
+        name=request.name.strip(),
+        email=email,
+        phone=phone,
+        company=request.company.strip(),
+        interest=request.interest.strip(),
+        message=request.message.strip()
+    )
+    return {"status": "received", "lead_id": lead_id}
+
+
 @app.post("/memory")
 def create_memory(
     request: MemoryRequest,
@@ -223,9 +297,11 @@ def create_memory(
     memory_id = remember(user_id, request.content)
     return {"status": "saved", "memory_id": memory_id}
 
+
 @app.get("/memory")
 def get_memories(user_id=Depends(authenticated_user)):
     return {"memories": list_memories(user_id)}
+
 
 @app.patch("/memory/{memory_id}")
 def edit_memory(
@@ -237,11 +313,13 @@ def edit_memory(
         raise HTTPException(status_code=404, detail="Memória não encontrada")
     return {"status": "updated", "memory_id": memory_id}
 
+
 @app.delete("/memory/{memory_id}")
 def delete_memory(memory_id: int, user_id=Depends(authenticated_user)):
     if not forget(user_id, memory_id):
         raise HTTPException(status_code=404, detail="Memória não encontrada")
     return {"status": "deleted", "memory_id": memory_id}
+
 
 @app.post("/plan")
 async def plan_task(
