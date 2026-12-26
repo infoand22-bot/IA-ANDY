@@ -46,29 +46,47 @@ def authenticated_user(
 
     return x_user_id
 
-def ensure_ollama():
-    global ollama_process
-
+def _ollama_models():
+    """Return installed model names, or None when the Ollama server is unreachable."""
     try:
         with httpx.Client(timeout=3) as client:
             response = client.get(f"{OLLAMA_URL}/api/tags")
             response.raise_for_status()
-            models = response.json().get("models", [])
-            if any(m.get("name") == MODEL for m in models):
-                return True
+            return {
+                item.get("name", "")
+                for item in response.json().get("models", [])
+            }
     except Exception:
-        pass
+        return None
+
+
+def _model_is_installed(models):
+    if not models:
+        return False
+    target = MODEL.strip()
+    return target in models or (
+        not target.endswith(":latest") and f"{target}:latest" in models
+    )
+
+
+def ensure_ollama():
+    global ollama_process
+
+    models = _ollama_models()
+    if models is not None:
+        # The server is already running. Never launch a second Ollama process
+        # just because the requested model is missing.
+        return _model_is_installed(models)
 
     with ollama_lock:
-        try:
-            with httpx.Client(timeout=3) as client:
-                response = client.get(f"{OLLAMA_URL}/api/tags")
-                response.raise_for_status()
-                models = response.json().get("models", [])
-                if any(m.get("name") == MODEL for m in models):
-                    return True
-        except Exception:
-            pass
+        models = _ollama_models()
+        if models is not None:
+            return _model_is_installed(models)
+
+        # Only start a local daemon when OLLAMA_URL points to this machine.
+        from urllib.parse import urlsplit
+        if urlsplit(OLLAMA_URL).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return False
 
         binary = shutil.which("ollama")
         if not binary:
@@ -83,17 +101,11 @@ def ensure_ollama():
         except Exception:
             return False
 
-        for _ in range(15):
+        for _ in range(20):
             time.sleep(1)
-            try:
-                with httpx.Client(timeout=3) as client:
-                    response = client.get(f"{OLLAMA_URL}/api/tags")
-                    response.raise_for_status()
-                    models = response.json().get("models", [])
-                    if any(m.get("name") == MODEL for m in models):
-                        return True
-            except Exception:
-                continue
+            models = _ollama_models()
+            if models is not None:
+                return _model_is_installed(models)
 
     return False
 
